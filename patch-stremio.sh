@@ -2,7 +2,7 @@
 #
 # Builds a Stremio IPK that actually plays video on LG webOS 26 (2026 TVs).
 #
-# Downloads the kieranbrown/stremio-webos release, applies two patches
+# Downloads the kieranbrown/stremio-webos release, applies the playback patches
 # (see README.md for why), and repacks it into a new IPK.
 #
 # Requires: curl, ar (binutils), tar, python3, ares-package (@webos-tools/cli)
@@ -54,6 +54,27 @@ if src.count(old) != 1:
     sys.exit(f"ERROR: expected exactly 1 HLS_V2_DISABLED assignment, found {src.count(old)}")
 src = src.replace(old, "process.env.UNITY_ENV")
 
+# For HLS media fetched through /proxy, preserve the raw path and query and
+# use Node's default certificate verification and redirect handling. The
+# existing proxy reconstructs paths from decoded route parameters and uses
+# a permissive HTTPS agent. Leave existing proxy clients on their own path.
+proxy_call = "handleFetchWithRedirects(dest,req,headers,httpsAgent,opts,cfgOpts).then"
+strict_fetch = r"""(opts.webosMedia === "1"
+    ? fetch(dest.protocol + "//" + dest.host + req.originalUrl.replace(/^.*?\/proxy\/[^/]+/, ""), {
+        method: req.method,
+        headers: makeHeaders(new Headers(req.headers), proxyReqHeaders)
+    })
+    : handleFetchWithRedirects(dest,req,headers,httpsAgent,opts,cfgOpts)).then"""
+if src.count(proxy_call) != 1:
+    sys.exit("ERROR: expected one media proxy fetch")
+src = src.replace(proxy_call, strict_fetch)
+
+# Absolute cross-origin entries in a proxied HLS playlist get new proxy options.
+new_opts = "return currentHeaders.forEach("
+if src.count(new_opts) != 1:
+    sys.exit("ERROR: expected one playlist proxy options builder")
+src = src.replace(new_opts, 'if (querystring.parse(virtualRootArray[virtualRootArray.length-1]).webosMedia === "1") newOpts.webosMedia = "1";' + new_opts)
+
 with open(path, "w", encoding="utf-8", errors="surrogateescape") as fh:
     fh.write(src)
 print("  server.js       - HLSv2 engine enabled")
@@ -67,6 +88,27 @@ print("  server.js       - HLSv2 engine enabled")
 # plays via hls.js/MSE - the one path webOS 26 does allow.
 call = re.compile(r"t\.canPlayStream\(\{\s*url:\s*r\s*\},\s*f\)")
 
+# ffprobe/ffmpeg cannot resolve remote hosts in the TV service jail. The
+# bundled Node server can. Only wrap named HTTP(S) hosts for the local server.
+media_param = re.compile(r'\["mediaURL",\s*r\]')
+proxied_media = r"""["mediaURL", (function (raw, server) {
+    var source, backend;
+    try {
+        source = new URL(raw);
+        backend = new URL(server, window.location.href);
+    } catch (error) {
+        return raw;
+    }
+    var local = /^(localhost|127(?:\.\d+){3}|\[::1\])$/i;
+    if (!local.test(backend.hostname) || !/^https?:$/.test(source.protocol) ||
+        local.test(source.hostname) || source.hostname === backend.hostname ||
+        /^\d+\.\d+\.\d+\.\d+$/.test(source.hostname) || source.hostname.charAt(0) === "[") {
+        return raw;
+    }
+    return "http://127.0.0.1:11470/proxy/webosMedia=1&d=" +
+        encodeURIComponent(source.origin) + source.pathname + source.search;
+})(r, n.streamingServerURL)]"""
+
 for name in ("video.chunk.js", "1477.chunk.js"):
     path = f"{svc}/www/{name}"
     with open(path, encoding="utf-8") as fh:
@@ -76,6 +118,10 @@ for name in ("video.chunk.js", "1477.chunk.js"):
     if hits != 1:
         sys.exit(f"ERROR: {name}: expected exactly 1 canPlayStream call, found {hits}")
     src = call.sub("Promise.resolve(!1)", src)
+
+    if len(media_param.findall(src)) != 1:
+        sys.exit(f"ERROR: {name}: expected exactly one HLS mediaURL argument")
+    src = media_param.sub(lambda _: proxied_media, src)
 
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(src)
