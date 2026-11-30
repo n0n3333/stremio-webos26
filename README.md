@@ -43,12 +43,13 @@ Nothing can play.
 
 ## The fix
 
-Two patches, applied by `patch-stremio.sh`:
+Playback changes applied by `patch-stremio.sh`:
 
 | File | Change | Effect |
 |---|---|---|
 | `services/io.strem.tv.server/server.js` | drop the hardcoded `HLS_V2_DISABLED=1` | `/hlsv2/*` works again |
 | `www/video.chunk.js`, `www/1477.chunk.js` | make the `canPlayStream()` probe always answer "no" | player always takes the HLS path |
+| HLS media URL and streaming server proxy | fetch remote HTTP(S) hostnames through the local Node server | the bundled ffprobe and ffmpeg can read remote media |
 
 The second patch matters because the probe is optimistic. It checks codec support and
 concludes the TV can play the file directly, which is true in principle and useless in
@@ -58,6 +59,8 @@ segments and hls.js plays them through MSE.
 
 There is no re-encode in the common case. H.264 video is copied, so the cost is
 container rewriting rather than transcoding. Audio does get re-encoded to AAC.
+
+Remote URLs can fail before playback starts because the bundled ffprobe cannot resolve hostnames inside the service jail. For the local streaming server, the player passes these URLs through its loopback HTTP proxy. The Node service resolves the hostname and forwards range requests. Local torrent streams already use a numeric address.
 
 ## Setup from scratch
 
@@ -157,12 +160,6 @@ with cron all do the job equally well. The token is a secret, so treat that flow
 same way you would treat one holding an API key.
 
 ## Known limitations
-
-**Debrid and other remote sources may not play.** The ffmpeg binary bundled in the app
-cannot resolve DNS inside the app's jail, there is no `/etc/resolv.conf` there. It fails
-with `Failed to resolve hostname ... Name or service not known`. Torrents are unaffected
-because the media URL handed to ffmpeg is `127.0.0.1`. The app's own network stack
-resolves names fine, this is specific to the static ffmpeg build.
 
 **Surround audio is downmixed to stereo.** The player advertises
 `maxAudioChannels=2`, so a DDP 5.1 track comes out as 2-channel AAC.
